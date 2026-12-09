@@ -382,5 +382,88 @@ class OneShotTests(unittest.TestCase):
             opening.assert_not_called()
 
 
+class UBootProbeTests(unittest.TestCase):
+    def invoke(self, output, opening, *, vid=0x1A86, pid=0x55D3):
+        serial_tools = types.SimpleNamespace(list_ports=types.SimpleNamespace(
+            comports=lambda: [types.SimpleNamespace(device="fake-port", vid=vid, pid=pid)]
+        ))
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.dict(sys.modules, {"serial": types.SimpleNamespace(), "serial.tools": serial_tools}), \
+                mock.patch.object(probe, "open_serial", opening), mock.patch("sys.stdout", new=stdout), \
+                mock.patch("sys.stderr", new=stderr):
+            status = probe.main(["uboot-probe", "fake-port", "--output", str(output), "--max-bytes", "4"])
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_invalid_capture_limits_do_not_arm_bridge(self):
+        serial = mock.Mock()
+        for duration, max_bytes in ((float("inf"), 1), (0, 1), (1, 0)):
+            with self.subTest(duration=duration, max_bytes=max_bytes):
+                with self.assertRaises(ValueError):
+                    probe.run_uboot_probe(serial, io.BytesIO(), duration, max_bytes)
+        serial.write.assert_not_called()
+
+    def test_fixed_request_preserves_raw_output_without_claiming_target_success(self):
+        raw = b"\x00\xff\r\n"
+        stream = types.SimpleNamespace(
+            read=io.BytesIO(raw + b"extra").read,
+            write=mock.Mock(return_value=len(b"D9W:ARM-UBOOT\n")),
+            close=mock.Mock(),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "probe.bin"
+
+            def open_after_output_reserved(port):
+                self.assertEqual(b"", output.read_bytes())
+                return stream
+
+            opening = mock.Mock(side_effect=open_after_output_reserved)
+            status, stdout, _ = self.invoke(output, opening)
+            self.assertEqual(raw, output.read_bytes())
+        self.assertEqual(0, status)
+        report = json.loads(stdout)
+        self.assertEqual("request_written_to_bridge", report["status"])
+        self.assertEqual("byte_limit", report["stopped_by"])
+        self.assertEqual(len(raw), report["received_bytes"])
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), report["received_sha256"])
+        stream.write.assert_called_once_with(b"D9W:ARM-UBOOT\n")
+        stream.close.assert_called_once_with()
+        opening.assert_called_once_with("fake-port")
+
+    def test_short_request_is_not_retried(self):
+        stream = types.SimpleNamespace(
+            read=mock.Mock(), write=mock.Mock(return_value=4), close=mock.Mock(),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "probe.bin"
+            status, stdout, _ = self.invoke(output, mock.Mock(return_value=stream))
+            self.assertEqual(b"", output.read_bytes())
+        self.assertEqual(1, status)
+        report = json.loads(stdout)
+        self.assertEqual("short_bridge_write", report["status"])
+        self.assertEqual("short_write", report["stopped_by"])
+        stream.write.assert_called_once_with(b"D9W:ARM-UBOOT\n")
+        stream.read.assert_not_called()
+        stream.close.assert_called_once_with()
+
+    def test_wrong_port_id_is_rejected_before_connection(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "probe.bin"
+            opening = mock.Mock()
+            status, _, stderr = self.invoke(output, opening, vid=0x303A, pid=0x1001)
+        self.assertEqual(2, status)
+        self.assertIn("uboot-probe requires the LuatOS CH343 serial port", stderr)
+        opening.assert_not_called()
+
+    def test_existing_output_is_preserved_and_no_connection_is_opened(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "probe.bin"
+            output.write_bytes(b"preserve prior log")
+            opening = mock.Mock()
+            status, _, _ = self.invoke(output, opening)
+            self.assertEqual(b"preserve prior log", output.read_bytes())
+        self.assertEqual(2, status)
+        opening.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

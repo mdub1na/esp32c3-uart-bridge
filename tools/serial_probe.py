@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Raw binary checks for the ESP32-C3 USB–UART bridge.
 
-The explicit ``loopback`` and ``one-shot`` commands write to the serial port.
+The explicit ``loopback``, ``one-shot`` and ``uboot-probe`` commands write to the
+serial port.
 The ``capture`` command saves incoming bytes verbatim. Opening a native
 Espressif serial port can still reset it through driver/OS line-state handling.
 Preconfiguring DTR and RTS low reduces that risk.
@@ -16,7 +17,7 @@ import sys
 import threading
 import time
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import BinaryIO, Optional, Sequence
 
@@ -33,6 +34,7 @@ LUATOS_USB_ID = (0x1A86, 0x55D3)
 LUATOS_FRAME_PREFIX = b"\x00ESP-UART:"
 LUATOS_LINE_LIMIT = 128
 PROMPT_QUIET_SECONDS = 0.1
+UBOOT_ARM_REQUEST = b"D9W:ARM-UBOOT\n"
 
 
 def _serial_module():
@@ -301,7 +303,29 @@ def run_one_shot(
     )
 
 
-def _require_luatos_port(port: str) -> None:
+def run_uboot_probe(
+    connection, output: BinaryIO, duration: float, max_bytes: int
+) -> CaptureResult:
+    """Request the bridge's fixed probe once, then capture its raw output."""
+    if not math.isfinite(duration) or duration <= 0 or max_bytes <= 0:
+        raise ValueError("capture duration and byte limit must be positive")
+    started = time.monotonic()
+    if connection.write(UBOOT_ARM_REQUEST) != len(UBOOT_ARM_REQUEST):
+        return CaptureResult(
+            status="short_bridge_write",
+            received_bytes=0,
+            elapsed_seconds=round(time.monotonic() - started, 6),
+            received_sha256=hashlib.sha256(b"").hexdigest(),
+            stopped_by="short_write",
+        )
+    print("Probe request written to bridge. Capturing UART output.", file=sys.stderr, flush=True)
+    return replace(
+        capture_raw(connection, output, duration, max_bytes),
+        status="request_written_to_bridge",
+    )
+
+
+def _require_luatos_port(port: str, command: str) -> None:
     _serial_module()
     from serial.tools import list_ports
 
@@ -309,7 +333,7 @@ def _require_luatos_port(port: str) -> None:
         device.device == port and (device.vid, device.pid) == LUATOS_USB_ID
         for device in list_ports.comports()
     ):
-        raise ValueError("one-shot requires the LuatOS CH343 serial port (1a86:55d3)")
+        raise ValueError(f"{command} requires the LuatOS CH343 serial port (1a86:55d3)")
 
 
 def _printable_ascii(value: str, limit: int) -> bytes:
@@ -384,6 +408,16 @@ def build_parser() -> argparse.ArgumentParser:
     one_shot.add_argument("--reply-duration", type=_positive_float, default=10.0,
                           help="seconds to capture after the bridge request (default: 10)")
     one_shot.add_argument("--max-bytes", type=_positive_int, default=1048576)
+    uboot_probe = commands.add_parser(
+        "uboot-probe", help="request the fixed LuatOS U-Boot probe",
+        epilog="The adapter uses its own arming timeout, independent of host capture limits.",
+    )
+    uboot_probe.add_argument("port")
+    uboot_probe.add_argument("--output", type=Path, required=True,
+                             help="new file for unchanged UART output")
+    uboot_probe.add_argument("--duration", type=_positive_float, default=200.0,
+                             help="host capture seconds (default: 200)")
+    uboot_probe.add_argument("--max-bytes", type=_positive_int, default=1048576)
     return parser
 
 
@@ -441,8 +475,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0 if result.status == "pass" else 1
         # Reserve the explicit output before touching the port. Never overwrite.
         with args.output.open("xb") as output:
-            if args.command == "one-shot":
-                _require_luatos_port(args.port)
+            if args.command in ("one-shot", "uboot-probe"):
+                _require_luatos_port(args.port, args.command)
             connection = open_serial(args.port)
             try:
                 if args.command == "one-shot":
@@ -451,6 +485,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         connection, output, prompt=args.prompt, line=args.line, duration=args.duration,
                         reply_duration=args.reply_duration, max_bytes=args.max_bytes,
                     )
+                elif args.command == "uboot-probe":
+                    result = run_uboot_probe(connection, output, args.duration, args.max_bytes)
                 else:
                     result = capture_raw(connection, output, args.duration, args.max_bytes)
             finally:

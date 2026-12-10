@@ -2,9 +2,16 @@
 
 #ifdef CONFIG_BRIDGE_LUATOS_RECOVERY
 #include "d9w_recovery.h"
-#include "esp_timer.h"
+#elif defined(CONFIG_BRIDGE_LUATOS_UBOOT)
+#include "uboot_io01_monitor.h"
+#include "uboot_probe.h"
+#include <stdio.h>
 #else
 #include "luatos_frame.h"
+#endif
+
+#if defined(CONFIG_BRIDGE_LUATOS_RECOVERY) || defined(CONFIG_BRIDGE_LUATOS_UBOOT)
+#include "esp_timer.h"
 #endif
 
 #include "driver/gpio.h"
@@ -80,7 +87,27 @@ static void configure_uarts(void)
                                         0, 0, NULL, 0));
 }
 
-enum tx_result { TX_SENT, TX_LOW, TX_ERROR };
+enum tx_result {
+    TX_SENT,
+    TX_LOW,
+    TX_ERROR,
+#ifdef CONFIG_BRIDGE_LUATOS_UBOOT
+    TX_TARGET_PENDING,
+#endif
+};
+
+#ifdef CONFIG_BRIDGE_LUATOS_UBOOT
+#define UBOOT_CTRL_C UINT8_C(0x03)
+
+static enum uboot_io01_sample last_io01_sample;
+
+static bool target_input_pending(void)
+{
+    size_t pending;
+    ESP_ERROR_CHECK(uart_get_buffered_data_len(TARGET_UART, &pending));
+    return pending != 0;
+}
+#endif
 
 static enum tx_result send_line(const void *line, size_t size)
 {
@@ -92,27 +119,47 @@ static enum tx_result send_line(const void *line, size_t size)
         vTaskDelay(pdMS_TO_TICKS(1));
     }
 
+#ifdef CONFIG_BRIDGE_LUATOS_UBOOT
+    /* A prompt or kernel handoff may have arrived during the idle check. */
+    if (target_input_pending())
+        return TX_TARGET_PENDING;
+    const bool sample_ctrl_c = size == 1 && *(const uint8_t *)line == UBOOT_CTRL_C;
+    bool sample_started = false;
+    if (sample_ctrl_c)
+        last_io01_sample = UBOOT_IO01_CAPTURE_ERROR;
+#endif
+
     ESP_ERROR_CHECK(gpio_set_level(TARGET_TX_GPIO, 1));
     /* In the pinned IDF, gpio_config applies open drain before output enable. */
     configure_target_tx(GPIO_MODE_INPUT_OUTPUT_OD);
     enum tx_result result = TX_ERROR;
     if (uart_set_pin(TARGET_UART, TARGET_TX_GPIO, UART_PIN_NO_CHANGE,
                      UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) == ESP_OK) {
+#ifdef CONFIG_BRIDGE_LUATOS_UBOOT
+        if (sample_ctrl_c)
+            sample_started = uboot_io01_monitor_start();
+#endif
         const int sent = uart_write_bytes(TARGET_UART, line, size);
         const esp_err_t done = uart_wait_tx_done(TARGET_UART, pdMS_TO_TICKS(25));
         if (sent == (int)size && done == ESP_OK)
             result = TX_SENT;
     }
     release_target_tx();
+#ifdef CONFIG_BRIDGE_LUATOS_UBOOT
+    if (sample_started)
+        last_io01_sample = uboot_io01_monitor_finish();
+#endif
     return result;
 }
 
-#ifdef CONFIG_BRIDGE_LUATOS_RECOVERY
+#if defined(CONFIG_BRIDGE_LUATOS_RECOVERY) || defined(CONFIG_BRIDGE_LUATOS_UBOOT)
 static uint64_t milliseconds(void)
 {
     return (uint64_t)esp_timer_get_time() / 1000;
 }
+#endif
 
+#ifdef CONFIG_BRIDGE_LUATOS_RECOVERY
 static void send_recovery(void)
 {
     static const char command[] = "/system/bin/reboot recovery\n";
@@ -146,6 +193,70 @@ static void poll_host(struct d9w_recovery *bridge)
         }
     }
 }
+#elif defined(CONFIG_BRIDGE_LUATOS_UBOOT)
+static void report_probe_status(const struct uboot_probe *bridge)
+{
+    char message[256];
+    const int size = snprintf(message, sizeof(message),
+        "\r\nD9W-UBOOT-STATUS armed=%u marker_seen=%u ctrlc_requested=%u ctrlc_sent=%u "
+        "io01_low=%u target_pending=%u tx_errors=%u help_sent=%u "
+        "io01_ctrlc_seen=%u io01_frame_mismatch=%u io01_capture_errors=%u\r\n",
+        (unsigned)bridge->armed, (unsigned)bridge->marker_seen,
+        bridge->ctrlc_count, bridge->ctrlc_sent, bridge->io01_low,
+        bridge->target_pending, bridge->tx_errors, bridge->help_sent,
+        bridge->io01_ctrlc_seen, bridge->io01_frame_mismatch, bridge->io01_capture_errors);
+    ESP_ERROR_CHECK(size > 0 && (size_t)size < sizeof(message) ? ESP_OK : ESP_FAIL);
+    write_host(message, (size_t)size);
+}
+
+static void poll_host(struct uboot_probe *bridge)
+{
+    uint8_t received[128];
+    const int count = uart_read_bytes(HOST_UART, received, sizeof(received), 0);
+    ESP_ERROR_CHECK(count >= 0 ? ESP_OK : ESP_FAIL);
+    const uint64_t now = milliseconds();
+    for (int i = 0; i < count; i++) {
+        if (uboot_probe_receive_host(bridge, received[i], now))
+            report_probe_status(bridge);
+    }
+}
+
+static void poll_probe_tx(struct uboot_probe *bridge)
+{
+    static const uint8_t ctrl_c = UBOOT_CTRL_C;
+    static const char help[] = "help\n";
+    static const enum uboot_probe_tx_outcome outcomes[] = {
+        [TX_SENT] = UBOOT_PROBE_TX_COMPLETE,
+        [TX_LOW] = UBOOT_PROBE_TX_IO01_LOW,
+        [TX_ERROR] = UBOOT_PROBE_TX_FAILED,
+        [TX_TARGET_PENDING] = UBOOT_PROBE_TX_TARGET_PENDING,
+    };
+    if (target_input_pending())
+        return;
+    const enum uboot_probe_tx request = uboot_probe_next_tx(bridge, milliseconds());
+    enum tx_result result;
+    switch (request) {
+    case UBOOT_PROBE_NO_TX:
+        return;
+    case UBOOT_PROBE_TX_CTRLC:
+        result = send_line(&ctrl_c, sizeof(ctrl_c));
+        if (result == TX_SENT) {
+            switch (last_io01_sample) {
+            case UBOOT_IO01_CTRL_C: bridge->io01_ctrlc_seen++; break;
+            case UBOOT_IO01_MISMATCH: bridge->io01_frame_mismatch++; break;
+            case UBOOT_IO01_CAPTURE_ERROR: bridge->io01_capture_errors++; break;
+            }
+        }
+        break;
+    case UBOOT_PROBE_TX_HELP:
+        result = send_line(help, sizeof(help) - 1);
+        break;
+    default:
+        uboot_probe_stop(bridge);
+        return;
+    }
+    uboot_probe_record_tx(bridge, request, outcomes[result]);
+}
 #else
 static void poll_host(luatos_frame_t *frame)
 {
@@ -161,7 +272,7 @@ static void poll_host(luatos_frame_t *frame)
 
 void app_main(void)
 {
-#ifdef CONFIG_BRIDGE_LUATOS_RECOVERY
+#if defined(CONFIG_BRIDGE_LUATOS_RECOVERY) || defined(CONFIG_BRIDGE_LUATOS_UBOOT)
     const gpio_config_t unused = {
         .pin_bit_mask = UINT64_C(1) << GPIO_NUM_0,
         .mode = GPIO_MODE_INPUT,
@@ -189,13 +300,16 @@ void app_main(void)
     HOST_MESSAGE("D9W-BRIDGE ONE-SHOT-RECOVERY-READY");
     HOST_MESSAGE("D9W-BRIDGE SESSION-READY");
     struct d9w_recovery bridge = {0};
+#elif defined(CONFIG_BRIDGE_LUATOS_UBOOT)
+    uboot_io01_monitor_init();
+    struct uboot_probe bridge = {0};
 #else
-    luatos_frame_t frame = {0};
+    luatos_frame_t bridge = {0};
 #endif
     uint8_t bytes[256];
     for (;;) {
-#ifndef CONFIG_BRIDGE_LUATOS_RECOVERY
-        poll_host(&frame);
+#if !defined(CONFIG_BRIDGE_LUATOS_RECOVERY) && !defined(CONFIG_BRIDGE_LUATOS_UBOOT)
+        poll_host(&bridge);
 #endif
         const int received = uart_read_bytes(TARGET_UART, bytes, sizeof(bytes),
                                              pdMS_TO_TICKS(10));
@@ -205,11 +319,20 @@ void app_main(void)
             const uint64_t now = milliseconds();
             for (int i = 0; i < received; i++)
                 d9w_recovery_receive_target(&bridge, bytes[i], now);
+#elif defined(CONFIG_BRIDGE_LUATOS_UBOOT)
+            const uint64_t now = milliseconds();
+            for (int i = 0; i < received; i++)
+                uboot_probe_receive_target(&bridge, bytes[i], now);
 #endif
             write_host(bytes, (size_t)received);
         }
 #ifdef CONFIG_BRIDGE_LUATOS_RECOVERY
         poll_host(&bridge);
+#elif defined(CONFIG_BRIDGE_LUATOS_UBOOT)
+        if (received < (int)sizeof(bytes)) {
+            poll_host(&bridge);
+            poll_probe_tx(&bridge);
+        }
 #endif
     }
 }

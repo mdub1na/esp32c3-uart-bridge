@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Raw binary checks for the ESP32-C3 USB–UART bridge.
 
-The explicit ``loopback`` and ``one-shot`` commands write to the serial port.
+The explicit ``loopback``, ``one-shot`` and ``uboot-probe`` commands write to the
+serial port.
 The ``capture`` command saves incoming bytes verbatim. Opening a native
 Espressif serial port can still reset it through driver/OS line-state handling.
 Preconfiguring DTR and RTS low reduces that risk.
@@ -12,11 +13,12 @@ import hashlib
 import json
 import math
 import random
+import re
 import sys
 import threading
 import time
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import BinaryIO, Optional, Sequence
 
@@ -33,6 +35,22 @@ LUATOS_USB_ID = (0x1A86, 0x55D3)
 LUATOS_FRAME_PREFIX = b"\x00ESP-UART:"
 LUATOS_LINE_LIMIT = 128
 PROMPT_QUIET_SECONDS = 0.1
+UBOOT_ARM_REQUEST = b"D9W:ARM-UBOOT\n"
+UBOOT_STATUS_REQUEST = b"D9W:UBOOT-STATUS\n"
+UBOOT_STATUS_TIMEOUT = 2.0
+UBOOT_STATUS_MAX_BYTES = 16 * 1024
+UBOOT_STATUS_PREFIX = b"D9W-UBOOT-STATUS"
+UBOOT_STATUS_LINE = re.compile(
+    rb"D9W-UBOOT-STATUS armed=(?P<armed>[01]) marker_seen=(?P<marker_seen>[01]) "
+    rb"ctrlc_requested=(?P<ctrlc_requested>0|[1-9][0-9]{0,9}) "
+    rb"ctrlc_sent=(?P<ctrlc_sent>0|[1-9][0-9]{0,9}) "
+    rb"io01_low=(?P<io01_low>0|[1-9][0-9]{0,9}) "
+    rb"target_pending=(?P<target_pending>0|[1-9][0-9]{0,9}) "
+    rb"tx_errors=(?P<tx_errors>0|[1-9][0-9]{0,9}) help_sent=(?P<help_sent>[01])"
+    rb"(?: io01_ctrlc_seen=(?P<io01_ctrlc_seen>0|[1-9][0-9]{0,9}) "
+    rb"io01_frame_mismatch=(?P<io01_frame_mismatch>0|[1-9][0-9]{0,9}) "
+    rb"io01_capture_errors=(?P<io01_capture_errors>0|[1-9][0-9]{0,9}))?"
+)
 
 
 def _serial_module():
@@ -240,7 +258,8 @@ def capture_raw(
     while received < max_bytes and time.monotonic() - started < duration:
         chunk = connection.read(min(READ_SIZE, max_bytes - received))
         if chunk:
-            output.write(chunk)
+            if output.write(chunk) != len(chunk):
+                raise OSError("short raw UART log write")
             digest.update(chunk)
             received += len(chunk)
     return CaptureResult(
@@ -301,7 +320,66 @@ def run_one_shot(
     )
 
 
-def _require_luatos_port(port: str) -> None:
+def run_uboot_probe(
+    connection, output: BinaryIO, duration: float, max_bytes: int
+) -> CaptureResult:
+    """Request the bridge's fixed probe once, then capture its raw output."""
+    if not math.isfinite(duration) or duration <= 0 or max_bytes <= 0:
+        raise ValueError("capture duration and byte limit must be positive")
+    started = time.monotonic()
+    if connection.write(UBOOT_ARM_REQUEST) != len(UBOOT_ARM_REQUEST):
+        return CaptureResult(
+            status="short_bridge_write",
+            received_bytes=0,
+            elapsed_seconds=round(time.monotonic() - started, 6),
+            received_sha256=hashlib.sha256(b"").hexdigest(),
+            stopped_by="short_write",
+        )
+    print("Probe request written to bridge. Capturing UART output.", file=sys.stderr, flush=True)
+    return replace(
+        capture_raw(connection, output, duration, max_bytes),
+        status="request_written_to_bridge",
+    )
+
+
+def parse_uboot_status(data: bytes) -> tuple[str, Optional[dict[str, int]]]:
+    """Recognize one complete bridge status line among raw UART bytes."""
+    lines = data.split(b"\n")
+    candidates = [
+        (index, line) for index, line in enumerate(lines) if line.startswith(UBOOT_STATUS_PREFIX)
+    ]
+    if not candidates:
+        if lines[-1].startswith(b"D9W-") and UBOOT_STATUS_PREFIX.startswith(lines[-1]):
+            return "incomplete_reply", None
+        return "no_reply", None
+    if len(candidates) != 1:
+        return "invalid_reply", None
+    index, line = candidates[0]
+    if index == len(lines) - 1:
+        return "incomplete_reply", None
+    match = UBOOT_STATUS_LINE.fullmatch(line[:-1] if line.endswith(b"\r") else line)
+    if not match:
+        return "invalid_reply", None
+    diagnostics = {name: int(value) for name, value in match.groupdict().items() if value is not None}
+    if any(value > 0xFFFFFFFF for value in diagnostics.values()):
+        return "invalid_reply", None
+    return "received", diagnostics
+
+
+def request_uboot_status(connection, output: BinaryIO) -> dict:
+    """Write one host-only request and save the subsequent bytes separately."""
+    if connection.write(UBOOT_STATUS_REQUEST) != len(UBOOT_STATUS_REQUEST):
+        return {"status": "short_bridge_write"}
+    captured = capture_raw(connection, output, UBOOT_STATUS_TIMEOUT, UBOOT_STATUS_MAX_BYTES)
+    output.seek(0)
+    status, diagnostics = parse_uboot_status(output.read())
+    report = {"status": status, "capture": asdict(captured)}
+    if diagnostics is not None:
+        report["diagnostics"] = diagnostics
+    return report
+
+
+def _require_luatos_port(port: str, command: str) -> None:
     _serial_module()
     from serial.tools import list_ports
 
@@ -309,7 +387,7 @@ def _require_luatos_port(port: str) -> None:
         device.device == port and (device.vid, device.pid) == LUATOS_USB_ID
         for device in list_ports.comports()
     ):
-        raise ValueError("one-shot requires the LuatOS CH343 serial port (1a86:55d3)")
+        raise ValueError(f"{command} requires the LuatOS CH343 serial port (1a86:55d3)")
 
 
 def _printable_ascii(value: str, limit: int) -> bytes:
@@ -384,6 +462,18 @@ def build_parser() -> argparse.ArgumentParser:
     one_shot.add_argument("--reply-duration", type=_positive_float, default=10.0,
                           help="seconds to capture after the bridge request (default: 10)")
     one_shot.add_argument("--max-bytes", type=_positive_int, default=1048576)
+    uboot_probe = commands.add_parser(
+        "uboot-probe", help="request the fixed LuatOS U-Boot probe",
+        epilog="The adapter uses its own arming timeout, independent of host capture limits.",
+    )
+    uboot_probe.add_argument("port")
+    uboot_probe.add_argument("--output", type=Path, required=True,
+                             help="new file for unchanged UART output")
+    uboot_probe.add_argument("--status-output", type=Path,
+                             help="new file for raw bytes captured after one bridge status request")
+    uboot_probe.add_argument("--duration", type=_positive_float, default=200.0,
+                             help="host capture seconds (default: 200)")
+    uboot_probe.add_argument("--max-bytes", type=_positive_int, default=1048576)
     return parser
 
 
@@ -439,24 +529,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 report["startup_capture"] = asdict(startup)
             print(json.dumps(report, sort_keys=True))
             return 0 if result.status == "pass" else 1
-        # Reserve the explicit output before touching the port. Never overwrite.
-        with args.output.open("xb") as output:
-            if args.command == "one-shot":
-                _require_luatos_port(args.port)
+        # Reserve explicit outputs before touching the port. Never overwrite.
+        with ExitStack() as resources:
+            output = resources.enter_context(
+                args.output.open("xb", buffering=0 if args.command == "uboot-probe" else -1)
+            )
+            status_output = None
+            if args.command == "uboot-probe" and args.status_output is not None:
+                status_output = resources.enter_context(args.status_output.open("x+b"))
+            if args.command in ("one-shot", "uboot-probe"):
+                _require_luatos_port(args.port, args.command)
             connection = open_serial(args.port)
-            try:
-                if args.command == "one-shot":
-                    print("Waiting for the literal prompt.", file=sys.stderr, flush=True)
-                    result = run_one_shot(
-                        connection, output, prompt=args.prompt, line=args.line, duration=args.duration,
-                        reply_duration=args.reply_duration, max_bytes=args.max_bytes,
-                    )
-                else:
-                    result = capture_raw(connection, output, args.duration, args.max_bytes)
-            finally:
-                connection.close()
-        print(json.dumps(asdict(result), sort_keys=True))
-        return 0 if result.status in ("captured", "request_written_to_bridge") else 1
+            resources.callback(connection.close)
+            if args.command == "one-shot":
+                print("Waiting for the literal prompt.", file=sys.stderr, flush=True)
+                result = run_one_shot(
+                    connection, output, prompt=args.prompt, line=args.line, duration=args.duration,
+                    reply_duration=args.reply_duration, max_bytes=args.max_bytes,
+                )
+            elif args.command == "uboot-probe":
+                result = run_uboot_probe(connection, output, args.duration, args.max_bytes)
+            else:
+                result = capture_raw(connection, output, args.duration, args.max_bytes)
+            report = asdict(result)
+            if status_output is not None:
+                report["bridge_status"] = (
+                    request_uboot_status(connection, status_output)
+                    if result.status == "request_written_to_bridge"
+                    else {"status": "skipped_arm_incomplete"}
+                )
+        print(json.dumps(report, sort_keys=True))
+        capture_ok = result.status in ("captured", "request_written_to_bridge")
+        status_ok = "bridge_status" not in report or report["bridge_status"]["status"] == "received"
+        return 0 if capture_ok and status_ok else 1
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)
         return 130

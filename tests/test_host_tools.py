@@ -382,5 +382,217 @@ class OneShotTests(unittest.TestCase):
             opening.assert_not_called()
 
 
+class UBootProbeTests(unittest.TestCase):
+    status_line = (
+        b"D9W-UBOOT-STATUS armed=1 marker_seen=1 ctrlc_requested=17 ctrlc_sent=15 "
+        b"io01_low=1 target_pending=3 tx_errors=1 help_sent=0\r\n"
+    )
+    extended_status_line = (
+        status_line[:-2] + b" io01_ctrlc_seen=14 io01_frame_mismatch=0 "
+        b"io01_capture_errors=4294967295\r\n"
+    )
+
+    def invoke(self, output, opening, *, status_output=None, vid=0x1A86, pid=0x55D3):
+        serial_tools = types.SimpleNamespace(list_ports=types.SimpleNamespace(
+            comports=lambda: [types.SimpleNamespace(device="fake-port", vid=vid, pid=pid)]
+        ))
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.dict(sys.modules, {"serial": types.SimpleNamespace(), "serial.tools": serial_tools}), \
+                mock.patch.object(probe, "open_serial", opening), mock.patch("sys.stdout", new=stdout), \
+                mock.patch("sys.stderr", new=stderr):
+            args = ["uboot-probe", "fake-port", "--output", str(output), "--max-bytes", "4"]
+            if status_output is not None:
+                args.extend(["--status-output", str(status_output)])
+            status = probe.main(args)
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_invalid_capture_limits_do_not_arm_bridge(self):
+        serial = mock.Mock()
+        for duration, max_bytes in ((float("inf"), 1), (0, 1), (1, 0)):
+            with self.subTest(duration=duration, max_bytes=max_bytes):
+                with self.assertRaises(ValueError):
+                    probe.run_uboot_probe(serial, io.BytesIO(), duration, max_bytes)
+        serial.write.assert_not_called()
+
+    def test_fixed_request_preserves_raw_output_without_claiming_target_success(self):
+        raw = b"\x00\xff\r\n"
+        stream = types.SimpleNamespace(
+            read=io.BytesIO(raw + b"extra").read,
+            write=mock.Mock(return_value=len(b"D9W:ARM-UBOOT\n")),
+            close=mock.Mock(),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "probe.bin"
+
+            def open_after_output_reserved(port):
+                self.assertEqual(b"", output.read_bytes())
+                return stream
+
+            opening = mock.Mock(side_effect=open_after_output_reserved)
+            status, stdout, _ = self.invoke(output, opening)
+            self.assertEqual(raw, output.read_bytes())
+        self.assertEqual(0, status)
+        report = json.loads(stdout)
+        self.assertEqual("request_written_to_bridge", report["status"])
+        self.assertNotIn("bridge_status", report)
+        self.assertEqual("byte_limit", report["stopped_by"])
+        self.assertEqual(len(raw), report["received_bytes"])
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), report["received_sha256"])
+        stream.write.assert_called_once_with(b"D9W:ARM-UBOOT\n")
+        stream.close.assert_called_once_with()
+        opening.assert_called_once_with("fake-port")
+
+    def test_short_request_is_not_retried(self):
+        stream = types.SimpleNamespace(
+            read=mock.Mock(), write=mock.Mock(return_value=4), close=mock.Mock(),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "probe.bin"
+            status_output = Path(temporary) / "status.bin"
+            status, stdout, _ = self.invoke(output, mock.Mock(return_value=stream), status_output=status_output)
+            self.assertEqual(b"", output.read_bytes())
+            self.assertEqual(b"", status_output.read_bytes())
+        self.assertEqual(1, status)
+        report = json.loads(stdout)
+        self.assertEqual("short_bridge_write", report["status"])
+        self.assertEqual("short_write", report["stopped_by"])
+        self.assertEqual({"status": "skipped_arm_incomplete"}, report["bridge_status"])
+        stream.write.assert_called_once_with(b"D9W:ARM-UBOOT\n")
+        stream.read.assert_not_called()
+        stream.close.assert_called_once_with()
+
+    def test_wrong_port_id_is_rejected_before_connection(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "probe.bin"
+            opening = mock.Mock()
+            status, _, stderr = self.invoke(output, opening, vid=0x303A, pid=0x1001)
+        self.assertEqual(2, status)
+        self.assertIn("uboot-probe requires the LuatOS CH343 serial port", stderr)
+        opening.assert_not_called()
+
+    def test_existing_output_is_preserved_and_no_connection_is_opened(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "probe.bin"
+            output.write_bytes(b"preserve prior log")
+            opening = mock.Mock()
+            status, _, _ = self.invoke(output, opening)
+            self.assertEqual(b"preserve prior log", output.read_bytes())
+        self.assertEqual(2, status)
+        opening.assert_not_called()
+
+    def test_existing_or_aliased_status_output_prevents_connection(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / "target.bin"
+            existing = Path(temporary) / "status.bin"
+            existing.write_bytes(b"keep prior status")
+            opening = mock.Mock()
+            status, _, _ = self.invoke(target, opening, status_output=existing)
+            self.assertEqual(2, status)
+            self.assertEqual(b"keep prior status", existing.read_bytes())
+            new = Path(temporary) / "new.bin"
+            status, _, _ = self.invoke(new, opening, status_output=new)
+            self.assertEqual(2, status)
+            opening.assert_not_called()
+
+    def test_status_request_is_separate_and_target_output_is_live(self):
+        raw = b"\x00\xff\r\n"
+        reply = b"background\r\n" + self.extended_status_line + b"\x80"
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "probe.bin"
+            status_output = Path(temporary) / "status.bin"
+
+            def write(data):
+                if data == b"D9W:UBOOT-STATUS\n":
+                    self.assertEqual(raw, output.read_bytes())
+                return len(data)
+
+            stream = types.SimpleNamespace(
+                read=io.BytesIO(raw + reply).read,
+                write=mock.Mock(side_effect=write),
+                close=mock.Mock(),
+            )
+
+            def open_after_both_outputs_reserved(port):
+                self.assertEqual(b"", output.read_bytes())
+                self.assertEqual(b"", status_output.read_bytes())
+                return stream
+
+            opening = mock.Mock(side_effect=open_after_both_outputs_reserved)
+            with mock.patch.object(probe, "UBOOT_STATUS_MAX_BYTES", len(reply)):
+                status, stdout, _ = self.invoke(output, opening, status_output=status_output)
+            self.assertEqual(raw, output.read_bytes())
+            self.assertEqual(reply, status_output.read_bytes())
+        self.assertEqual(0, status)
+        report = json.loads(stdout)
+        self.assertEqual("request_written_to_bridge", report["status"])
+        self.assertEqual("received", report["bridge_status"]["status"])
+        self.assertEqual(hashlib.sha256(reply).hexdigest(),
+                         report["bridge_status"]["capture"]["received_sha256"])
+        self.assertEqual({
+            "armed": 1, "marker_seen": 1, "ctrlc_requested": 17, "ctrlc_sent": 15,
+            "io01_low": 1, "target_pending": 3, "tx_errors": 1, "help_sent": 0,
+            "io01_ctrlc_seen": 14, "io01_frame_mismatch": 0, "io01_capture_errors": 0xFFFFFFFF,
+        }, report["bridge_status"]["diagnostics"])
+        self.assertEqual([mock.call(b"D9W:ARM-UBOOT\n"), mock.call(b"D9W:UBOOT-STATUS\n")],
+                         stream.write.call_args_list)
+        opening.assert_called_once_with("fake-port")
+        stream.close.assert_called_once_with()
+
+    def test_missing_reply_and_short_status_request_are_explicit(self):
+        arm, request = b"D9W:ARM-UBOOT\n", b"D9W:UBOOT-STATUS\n"
+        for written, expected in ((len(request), "no_reply"), (3, "short_bridge_write")):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as temporary:
+                output = Path(temporary) / "probe.bin"
+                status_output = Path(temporary) / "status.bin"
+                stream = types.SimpleNamespace(
+                    read=io.BytesIO(b"boot").read,
+                    write=mock.Mock(side_effect=[len(arm), written]),
+                    close=mock.Mock(),
+                )
+                with mock.patch.object(probe, "UBOOT_STATUS_TIMEOUT", 0.01):
+                    status, stdout, _ = self.invoke(
+                        output, mock.Mock(return_value=stream), status_output=status_output,
+                    )
+                self.assertEqual(1, status)
+                self.assertEqual(expected, json.loads(stdout)["bridge_status"]["status"])
+                self.assertEqual(b"boot", output.read_bytes())
+                self.assertEqual(b"", status_output.read_bytes())
+                self.assertEqual([mock.call(arm), mock.call(request)], stream.write.call_args_list)
+
+    def test_status_parser_preserves_legacy_result(self):
+        self.assertEqual(("received", {
+            "armed": 1, "marker_seen": 1, "ctrlc_requested": 17, "ctrlc_sent": 15,
+            "io01_low": 1, "target_pending": 3, "tx_errors": 1, "help_sent": 0,
+        }), probe.parse_uboot_status(self.status_line))
+
+    def test_status_parser_requires_one_complete_exact_line_with_valid_values(self):
+        line = self.status_line
+        extended = self.extended_status_line
+        cases = (
+            (b"", "no_reply"),
+            (b"prefix " + line, "no_reply"),
+            (b"D9W-UBOOT-STAT", "incomplete_reply"),
+            (line[:-1], "incomplete_reply"),
+            (line.replace(b"armed=1", b"armed=2"), "invalid_reply"),
+            (line.replace(b"marker_seen=1", b"marker_seen=2"), "invalid_reply"),
+            (line.replace(b"help_sent=0", b"help_sent=2"), "invalid_reply"),
+            (line.replace(b"ctrlc_sent=15", b"ctrlc_sent=4294967296"), "invalid_reply"),
+            (line.replace(b"ctrlc_sent=15", b"ctrlc_sent=015"), "invalid_reply"),
+            (line.replace(b"tx_errors=1 ", b""), "invalid_reply"),
+            (line.replace(b"help_sent=0", b"help_sent=0 extra"), "invalid_reply"),
+            (line + line, "invalid_reply"),
+            (line[:-2] + b" io01_ctrlc_seen=14", "incomplete_reply"),
+            (line[:-2] + b" io01_ctrlc_seen=14\r\n", "invalid_reply"),
+            (extended.replace(b"io01_frame_mismatch=0 ", b""), "invalid_reply"),
+            (extended.replace(b"io01_ctrlc_seen=14", b"io01_ctrlc_seen=014"), "invalid_reply"),
+            (extended.replace(b"io01_frame_mismatch=0", b"io01_frame_mismatch=-1"), "invalid_reply"),
+            (extended.replace(b"io01_capture_errors=4294967295",
+                              b"io01_capture_errors=4294967296"), "invalid_reply"),
+        )
+        for payload, expected in cases:
+            with self.subTest(payload=payload):
+                self.assertEqual((expected, None), probe.parse_uboot_status(payload))
+
+
 if __name__ == "__main__":
     unittest.main()

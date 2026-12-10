@@ -11,6 +11,13 @@ enum uboot_probe_tx {
     UBOOT_PROBE_TX_HELP,
 };
 
+enum uboot_probe_tx_outcome {
+    UBOOT_PROBE_TX_COMPLETE,
+    UBOOT_PROBE_TX_IO01_LOW,
+    UBOOT_PROBE_TX_TARGET_PENDING,
+    UBOOT_PROBE_TX_FAILED,
+};
+
 enum uboot_probe_phase {
     UBOOT_PROBE_IDLE,
     UBOOT_PROBE_WAITING,
@@ -23,21 +30,34 @@ enum uboot_probe_phase {
 struct uboot_probe {
     enum uboot_probe_phase phase;
     char target_line[40];
+    char host_line[16];
     size_t target_length;
-    size_t host_matched;
+    size_t host_length;
     uint64_t armed_ms;
     uint64_t sweep_ms;
     uint64_t last_ctrlc_ms;
     uint64_t last_target_ms;
     unsigned ctrlc_count;
+    unsigned ctrlc_sent;
+    unsigned io01_low;
+    unsigned target_pending;
+    unsigned tx_errors;
+    unsigned help_sent;
+    /* Remain set after completion for the host's status report. */
+    bool armed;
+    bool marker_seen;
     bool target_discard;
     bool host_discard;
     bool completed_prompt;
 };
 
-void uboot_probe_receive_host(struct uboot_probe *probe, uint8_t byte, uint64_t now_ms);
+/* True requests a host-only status report. It never schedules a target write. */
+bool uboot_probe_receive_host(struct uboot_probe *probe, uint8_t byte, uint64_t now_ms);
 void uboot_probe_receive_target(struct uboot_probe *probe, uint8_t byte, uint64_t now_ms);
 enum uboot_probe_tx uboot_probe_next_tx(struct uboot_probe *probe, uint64_t now_ms);
+/* Call once for each non-NO_TX result after handling it. */
+void uboot_probe_record_tx(struct uboot_probe *probe, enum uboot_probe_tx kind,
+                           enum uboot_probe_tx_outcome outcome);
 void uboot_probe_stop(struct uboot_probe *probe);
 
 #endif

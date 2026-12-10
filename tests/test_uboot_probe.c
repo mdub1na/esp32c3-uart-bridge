@@ -4,12 +4,15 @@
 #include <stdio.h>
 
 #define ARM "D9W:ARM-UBOOT\n"
+#define STATUS "D9W:UBOOT-STATUS\n"
 #define ENVIRONMENT "Loading Environment from MMC... OK"
 
-static void host(struct uboot_probe *probe, const char *line, uint64_t now_ms)
+static unsigned host(struct uboot_probe *probe, const char *line, uint64_t now_ms)
 {
+    unsigned reports = 0;
     for (size_t i = 0; line[i]; i++)
-        uboot_probe_receive_host(probe, (uint8_t)line[i], now_ms);
+        reports += uboot_probe_receive_host(probe, (uint8_t)line[i], now_ms);
+    return reports;
 }
 
 static void target(struct uboot_probe *probe, const char *line, uint64_t now_ms)
@@ -183,6 +186,112 @@ static void test_linux_and_explicit_stop(void)
     assert(uboot_probe_next_tx(&probe, 1100) == UBOOT_PROBE_NO_TX);
 }
 
+static void test_exact_host_only_status(void)
+{
+    const char *const rejected[] = {
+        "D9W:UBOOT-STATUS \n", "D9W:UBOOT-STATUS\r\n", "xD9W:UBOOT-STATUS\n",
+        "D9W:UBOOT-STAT\nUS\n", "d9w:UBOOT-STATUS\n",
+        "abcdefghijklmnopqrstuvwxyz0123456789D9W:UBOOT-STATUS\n",
+    };
+    struct uboot_probe probe = {0};
+    for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++)
+        assert(host(&probe, rejected[i], 100) == 0);
+    assert(host(&probe, "D9W:UBOOT-", 101) == 0);
+    assert(host(&probe, "STATUS", 102) == 0);
+    assert(host(&probe, "\n", 103) == 1);
+    assert(host(&probe, STATUS STATUS, 104) == 2);
+    assert(probe.phase == UBOOT_PROBE_IDLE && !probe.armed && !probe.marker_seen);
+    target(&probe, ENVIRONMENT "\r\nfastboot# ", 105);
+    assert(uboot_probe_next_tx(&probe, 225) == UBOOT_PROBE_NO_TX);
+
+    target(&probe, "\r\n", 226);
+    assert(host(&probe, ARM, 227) == 0);
+    assert(probe.phase == UBOOT_PROBE_WAITING && probe.armed && !probe.marker_seen);
+    assert(host(&probe, STATUS, 228) == 1);
+    assert(host(&probe, ARM, 229) == 0);
+    assert(probe.armed_ms == 227);
+
+    target(&probe, ENVIRONMENT "\n", 230);
+    assert(probe.phase == UBOOT_PROBE_SWEEP && probe.marker_seen);
+    assert(host(&probe, STATUS, 231) == 0);
+    assert(uboot_probe_next_tx(&probe, 231) == UBOOT_PROBE_TX_CTRLC);
+    target(&probe, "fastboot#\r\n", 232);
+    assert(probe.phase == UBOOT_PROBE_TAIL);
+    assert(host(&probe, STATUS, 233) == 0);
+    assert(uboot_probe_next_tx(&probe, 351) == UBOOT_PROBE_NO_TX);
+    assert(uboot_probe_next_tx(&probe, 352) == UBOOT_PROBE_TX_HELP);
+    assert(host(&probe, STATUS STATUS, 353) == 2);
+    assert(probe.phase == UBOOT_PROBE_DONE && probe.armed && probe.marker_seen);
+    assert(host(&probe, ARM, 354) == 0);
+    assert(probe.armed_ms == 227);
+    assert(uboot_probe_next_tx(&probe, 355) == UBOOT_PROBE_NO_TX);
+}
+
+static void test_status_does_not_span_sweep(void)
+{
+    struct uboot_probe probe = {0};
+    host(&probe, ARM, 100);
+    assert(host(&probe, "D9W:UBOOT-STATUS", 101) == 0);
+    target(&probe, ENVIRONMENT "\r\n", 102);
+    target(&probe, "Starting kernel", 103);
+    assert(host(&probe, "\n", 104) == 0);
+    assert(host(&probe, STATUS, 105) == 1);
+
+    probe = (struct uboot_probe){0};
+    host(&probe, ARM, 100);
+    target(&probe, ENVIRONMENT "\r\n", 101);
+    assert(host(&probe, "D9W:", 102) == 0);
+    assert(host(&probe, "UBOOT-STATUS\n", 3000) == 0);
+    assert(host(&probe, STATUS, 3001) == 1);
+    assert(probe.phase == UBOOT_PROBE_DONE);
+}
+
+static void test_transmit_outcomes(void)
+{
+    struct uboot_probe probe = {0};
+    host(&probe, ARM, 0);
+    target(&probe, ENVIRONMENT "\n", 100);
+    enum uboot_probe_tx kind = uboot_probe_next_tx(&probe, 100);
+    assert(kind == UBOOT_PROBE_TX_CTRLC);
+    uboot_probe_record_tx(&probe, kind, UBOOT_PROBE_TX_TARGET_PENDING);
+    assert(probe.phase == UBOOT_PROBE_SWEEP && probe.target_pending == 1);
+    assert(probe.ctrlc_count == 1 && probe.ctrlc_sent == 0);
+    kind = uboot_probe_next_tx(&probe, 120);
+    assert(kind == UBOOT_PROBE_TX_CTRLC);
+    uboot_probe_record_tx(&probe, kind, UBOOT_PROBE_TX_COMPLETE);
+    assert(probe.ctrlc_count == 2 && probe.ctrlc_sent == 1);
+
+    target(&probe, "fastboot# ", 121);
+    kind = uboot_probe_next_tx(&probe, 241);
+    assert(kind == UBOOT_PROBE_TX_HELP && probe.help_sent == 0);
+    uboot_probe_record_tx(&probe, kind, UBOOT_PROBE_TX_COMPLETE);
+    assert(probe.phase == UBOOT_PROBE_DONE && probe.help_sent == 1);
+    assert(probe.io01_low == 0 && probe.tx_errors == 0);
+    assert(uboot_probe_next_tx(&probe, 260) == UBOOT_PROBE_NO_TX);
+
+    probe = (struct uboot_probe){0};
+    host(&probe, ARM, 0);
+    target(&probe, ENVIRONMENT "\n", 100);
+    kind = uboot_probe_next_tx(&probe, 100);
+    assert(kind == UBOOT_PROBE_TX_CTRLC);
+    uboot_probe_record_tx(&probe, kind, UBOOT_PROBE_TX_IO01_LOW);
+    assert(probe.phase == UBOOT_PROBE_DONE && probe.io01_low == 1);
+    assert(probe.ctrlc_sent == 0 && probe.help_sent == 0 && probe.tx_errors == 0);
+    assert(uboot_probe_next_tx(&probe, 120) == UBOOT_PROBE_NO_TX);
+
+    probe = (struct uboot_probe){0};
+    uboot_probe_record_tx(&probe, UBOOT_PROBE_NO_TX, UBOOT_PROBE_TX_FAILED);
+    assert(probe.tx_errors == 0 && probe.phase == UBOOT_PROBE_IDLE);
+    host(&probe, ARM, 0);
+    target(&probe, ENVIRONMENT "\n", 100);
+    kind = uboot_probe_next_tx(&probe, 100);
+    assert(kind == UBOOT_PROBE_TX_CTRLC);
+    uboot_probe_record_tx(&probe, kind, UBOOT_PROBE_TX_FAILED);
+    assert(probe.phase == UBOOT_PROBE_DONE && probe.tx_errors == 1);
+    assert(probe.ctrlc_sent == 0 && probe.help_sent == 0 && probe.io01_low == 0);
+    assert(uboot_probe_next_tx(&probe, 120) == UBOOT_PROBE_NO_TX);
+}
+
 int main(void)
 {
     test_exact_arm_and_fresh_line();
@@ -190,6 +299,9 @@ int main(void)
     test_whole_quiet_prompt_and_single_help();
     test_lookalikes_and_tail();
     test_linux_and_explicit_stop();
+    test_exact_host_only_status();
+    test_status_does_not_span_sweep();
+    test_transmit_outcomes();
     puts("U-Boot diagnostic probe tests passed");
     return 0;
 }

@@ -10,6 +10,7 @@
 #define CTRLC_LIMIT 100
 
 static const char host_arm[] = "D9W:ARM-UBOOT";
+static const char host_status[] = "D9W:UBOOT-STATUS";
 static const char boot_environment[] = "Loading Environment from MMC... OK";
 static const char prompt[] = "fastboot#";
 
@@ -49,35 +50,51 @@ static size_t target_length(const struct uboot_probe *probe)
     return length && probe->target_line[length - 1] == '\r' ? length - 1 : length;
 }
 
+static bool line_equals(const char *line, size_t length, const char *expected)
+{
+    return length == strlen(expected) && !memcmp(line, expected, length);
+}
+
 static bool starts_with(const char *line, size_t length, const char *prefix)
 {
     const size_t prefix_length = strlen(prefix);
     return length >= prefix_length && !memcmp(line, prefix, prefix_length);
 }
 
-void uboot_probe_receive_host(struct uboot_probe *probe, uint8_t byte, uint64_t now_ms)
+bool uboot_probe_receive_host(struct uboot_probe *probe, uint8_t byte, uint64_t now_ms)
 {
-    if (probe->phase != UBOOT_PROBE_IDLE)
-        return;
-
-    if (byte == '\n') {
-        if (!probe->host_discard && probe->host_matched == sizeof(host_arm) - 1) {
-            probe->phase = UBOOT_PROBE_WAITING;
-            probe->armed_ms = now_ms;
-            /* A target line begun before arming cannot start a sweep. */
-            if (probe->target_length)
-                probe->target_discard = true;
-        }
-        probe->host_matched = 0;
-        probe->host_discard = false;
-        return;
+    advance(probe, now_ms);
+    if (probe->phase == UBOOT_PROBE_SWEEP || probe->phase == UBOOT_PROBE_TAIL) {
+        probe->host_length = 0;
+        probe->host_discard = byte != '\n';
+        return false;
     }
-    if (probe->host_discard)
-        return;
-    if (probe->host_matched == sizeof(host_arm) - 1 || byte != host_arm[probe->host_matched])
-        probe->host_discard = true;
-    else
-        probe->host_matched++;
+
+    if (byte != '\n') {
+        if (probe->host_length == sizeof(probe->host_line))
+            probe->host_discard = true;
+        if (!probe->host_discard)
+            probe->host_line[probe->host_length++] = (char)byte;
+        return false;
+    }
+
+    const size_t length = probe->host_length;
+    const bool valid = !probe->host_discard;
+    probe->host_length = 0;
+    probe->host_discard = false;
+    if (!valid)
+        return false;
+    if (line_equals(probe->host_line, length, host_status))
+        return true;
+    if (probe->phase == UBOOT_PROBE_IDLE && line_equals(probe->host_line, length, host_arm)) {
+        probe->phase = UBOOT_PROBE_WAITING;
+        probe->armed = true;
+        probe->armed_ms = now_ms;
+        /* A target line begun before arming cannot start a sweep. */
+        if (probe->target_length)
+            probe->target_discard = true;
+    }
+    return false;
 }
 
 void uboot_probe_receive_target(struct uboot_probe *probe, uint8_t byte, uint64_t now_ms)
@@ -92,10 +109,12 @@ void uboot_probe_receive_target(struct uboot_probe *probe, uint8_t byte, uint64_
         const size_t length = target_length(probe);
         if (!probe->target_discard) {
             if (probe->phase == UBOOT_PROBE_WAITING &&
-                length == sizeof(boot_environment) - 1 &&
-                !memcmp(probe->target_line, boot_environment, length)) {
+                line_equals(probe->target_line, length, boot_environment)) {
                 probe->phase = UBOOT_PROBE_SWEEP;
+                probe->marker_seen = true;
                 probe->sweep_ms = now_ms;
+                if (probe->host_length)
+                    probe->host_discard = true;
             } else if ((probe->phase == UBOOT_PROBE_SWEEP || probe->phase == UBOOT_PROBE_TAIL) &&
                        is_prompt(probe->target_line, length)) {
                 probe->phase = UBOOT_PROBE_TAIL;
@@ -148,4 +167,31 @@ enum uboot_probe_tx uboot_probe_next_tx(struct uboot_probe *probe, uint64_t now_
     probe->last_ctrlc_ms = now_ms;
     probe->ctrlc_count++;
     return UBOOT_PROBE_TX_CTRLC;
+}
+
+void uboot_probe_record_tx(struct uboot_probe *probe, enum uboot_probe_tx kind,
+                           enum uboot_probe_tx_outcome outcome)
+{
+    if (kind != UBOOT_PROBE_TX_CTRLC && kind != UBOOT_PROBE_TX_HELP)
+        return;
+
+    switch (outcome) {
+    case UBOOT_PROBE_TX_COMPLETE:
+        if (kind == UBOOT_PROBE_TX_CTRLC)
+            probe->ctrlc_sent++;
+        else
+            probe->help_sent++;
+        break;
+    case UBOOT_PROBE_TX_IO01_LOW:
+        probe->io01_low++;
+        uboot_probe_stop(probe);
+        break;
+    case UBOOT_PROBE_TX_TARGET_PENDING:
+        probe->target_pending++;
+        break;
+    case UBOOT_PROBE_TX_FAILED:
+        probe->tx_errors++;
+        uboot_probe_stop(probe);
+        break;
+    }
 }

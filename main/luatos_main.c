@@ -4,6 +4,7 @@
 #include "d9w_recovery.h"
 #elif defined(CONFIG_BRIDGE_LUATOS_UBOOT)
 #include "uboot_probe.h"
+#include <stdio.h>
 #else
 #include "luatos_frame.h"
 #endif
@@ -176,24 +177,46 @@ static void poll_host(struct d9w_recovery *bridge)
     }
 }
 #elif defined(CONFIG_BRIDGE_LUATOS_UBOOT)
+static void report_probe_status(const struct uboot_probe *bridge)
+{
+    char message[256];
+    const int size = snprintf(message, sizeof(message),
+        "\r\nD9W-UBOOT-STATUS armed=%u marker_seen=%u ctrlc_requested=%u ctrlc_sent=%u "
+        "io01_low=%u target_pending=%u tx_errors=%u help_sent=%u\r\n",
+        (unsigned)bridge->armed, (unsigned)bridge->marker_seen,
+        bridge->ctrlc_count, bridge->ctrlc_sent, bridge->io01_low,
+        bridge->target_pending, bridge->tx_errors, bridge->help_sent);
+    ESP_ERROR_CHECK(size > 0 && (size_t)size < sizeof(message) ? ESP_OK : ESP_FAIL);
+    write_host(message, (size_t)size);
+}
+
 static void poll_host(struct uboot_probe *bridge)
 {
     uint8_t received[128];
     const int count = uart_read_bytes(HOST_UART, received, sizeof(received), 0);
     ESP_ERROR_CHECK(count >= 0 ? ESP_OK : ESP_FAIL);
     const uint64_t now = milliseconds();
-    for (int i = 0; i < count; i++)
-        uboot_probe_receive_host(bridge, received[i], now);
+    for (int i = 0; i < count; i++) {
+        if (uboot_probe_receive_host(bridge, received[i], now))
+            report_probe_status(bridge);
+    }
 }
 
 static void poll_probe_tx(struct uboot_probe *bridge)
 {
     static const uint8_t ctrl_c = 0x03;
     static const char help[] = "help\n";
+    static const enum uboot_probe_tx_outcome outcomes[] = {
+        [TX_SENT] = UBOOT_PROBE_TX_COMPLETE,
+        [TX_LOW] = UBOOT_PROBE_TX_IO01_LOW,
+        [TX_ERROR] = UBOOT_PROBE_TX_FAILED,
+        [TX_TARGET_PENDING] = UBOOT_PROBE_TX_TARGET_PENDING,
+    };
     if (target_input_pending())
         return;
+    const enum uboot_probe_tx request = uboot_probe_next_tx(bridge, milliseconds());
     enum tx_result result;
-    switch (uboot_probe_next_tx(bridge, milliseconds())) {
+    switch (request) {
     case UBOOT_PROBE_NO_TX:
         return;
     case UBOOT_PROBE_TX_CTRLC:
@@ -206,8 +229,7 @@ static void poll_probe_tx(struct uboot_probe *bridge)
         uboot_probe_stop(bridge);
         return;
     }
-    if (result != TX_SENT && result != TX_TARGET_PENDING)
-        uboot_probe_stop(bridge);
+    uboot_probe_record_tx(bridge, request, outcomes[result]);
 }
 #else
 static void poll_host(luatos_frame_t *frame)

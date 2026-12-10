@@ -24,7 +24,8 @@ new local file.
 ```sh
 python3 tools/serial_probe.py list
 mkdir -p local
-python3 tools/serial_probe.py uboot-probe PORT --output local/uboot.bin
+python3 tools/serial_probe.py uboot-probe PORT --output local/uboot.bin \
+    --status-output local/uboot-status.log
 ```
 
 Start the boot after the host reports that it sent the arming request to
@@ -38,6 +39,26 @@ with a two-second window and a hard limit of 100 bytes. It stops sending
 Ctrl+C when it sees the U-Boot prompt or a kernel handoff message. After a
 quiet `fastboot#` prompt, it sends one `help` line. These are the only target
 inputs in this profile.
+
+## Read the bridge report
+
+`--status-output` requests a snapshot on the same connection after the
+raw capture ends. The reply is written to a separate file and the tool
+includes the decoded report in its JSON output. Without this option, the
+host sends only the arming request. Use the default capture duration to
+cover the complete probe window.
+
+| Field | Observation on the bridge |
+| --- | --- |
+| `armed`, `marker_seen` | Whether the bridge accepted the arm and saw the expected environment-load line |
+| `ctrlc_requested`, `ctrlc_sent` | Scheduled Ctrl+C attempts and transmissions completed by the UART driver |
+| `io01_low` | Transmissions refused because IO01 was low during the idle check |
+| `target_pending` | Scheduled transmissions deferred when target input arrived during the idle check |
+| `tx_errors`, `help_sent` | UART transmit errors and completed `help` sends |
+
+The bridge answers the status request outside the transmit window. A
+completed transmit describes the ESP UART driver. Use the projector's
+prompt and command listing to verify that U-Boot received the input.
 
 ## Check the result
 

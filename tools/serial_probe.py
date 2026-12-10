@@ -47,6 +47,9 @@ UBOOT_STATUS_LINE = re.compile(
     rb"io01_low=(?P<io01_low>0|[1-9][0-9]{0,9}) "
     rb"target_pending=(?P<target_pending>0|[1-9][0-9]{0,9}) "
     rb"tx_errors=(?P<tx_errors>0|[1-9][0-9]{0,9}) help_sent=(?P<help_sent>[01])"
+    rb"(?: io01_ctrlc_seen=(?P<io01_ctrlc_seen>0|[1-9][0-9]{0,9}) "
+    rb"io01_frame_mismatch=(?P<io01_frame_mismatch>0|[1-9][0-9]{0,9}) "
+    rb"io01_capture_errors=(?P<io01_capture_errors>0|[1-9][0-9]{0,9}))?"
 )
 
 
@@ -357,7 +360,7 @@ def parse_uboot_status(data: bytes) -> tuple[str, Optional[dict[str, int]]]:
     match = UBOOT_STATUS_LINE.fullmatch(line[:-1] if line.endswith(b"\r") else line)
     if not match:
         return "invalid_reply", None
-    diagnostics = {name: int(value) for name, value in match.groupdict().items()}
+    diagnostics = {name: int(value) for name, value in match.groupdict().items() if value is not None}
     if any(value > 0xFFFFFFFF for value in diagnostics.values()):
         return "invalid_reply", None
     return "received", diagnostics

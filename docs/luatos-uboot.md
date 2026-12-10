@@ -55,10 +55,15 @@ cover the complete probe window.
 | `io01_low` | Transmissions refused because IO01 was low during the idle check |
 | `target_pending` | Scheduled transmissions deferred when target input arrived during the idle check |
 | `tx_errors`, `help_sent` | UART transmit errors and completed `help` sends |
+| `io01_ctrlc_seen` | Completed Ctrl+C sends with a matching digital UART frame sampled on the IO01 pad |
+| `io01_frame_mismatch` | Completed Ctrl+C sends with a captured waveform that did not match the frame |
+| `io01_capture_errors` | Completed Ctrl+C sends with no usable sample from the monitor |
 
 The bridge answers the status request outside the transmit window. A
-completed transmit describes the ESP UART driver. Use the projector's
-prompt and command listing to verify that U-Boot received the input.
+completed transmit describes the ESP UART driver. RMT readback checks the
+digital waveform at the ESP's own IO01 pad, without extra wiring. The
+projector-side RX waveform and U-Boot's prompt and command listing are
+separate observations.
 
 ## Check the result
 

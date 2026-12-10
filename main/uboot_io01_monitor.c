@@ -15,6 +15,8 @@
 #define RX_CHANNEL_OFFSET (SOC_RMT_CHANNELS_PER_GROUP - SOC_RMT_TX_CANDIDATES_PER_GROUP)
 #define CAPTURE_SYMBOLS 16
 #define CAPTURE_TIMEOUT_MS 2
+#define CAPTURE_IDLE_NS 250000U
+#define CAPTURE_IDLE_TICKS (CAPTURE_IDLE_NS / (1000000000U / UBOOT_IO01_SAMPLE_HZ))
 
 _Static_assert(SOC_RMT_GROUPS == 1, "The monitor uses the ESP32-C3 RMT group");
 
@@ -105,7 +107,7 @@ bool uboot_io01_monitor_start(void)
 
     const rmt_receive_config_t capture_config = {
         .signal_range_min_ns = 1000,
-        .signal_range_max_ns = 250000,
+        .signal_range_max_ns = CAPTURE_IDLE_NS,
     };
     if (rmt_receive(s_channel, s_symbols, sizeof(s_symbols), &capture_config) != ESP_OK) {
         reset_receiver();
@@ -134,5 +136,9 @@ enum uboot_io01_sample uboot_io01_monitor_finish(void)
         runs[2 * i] = (struct uboot_io01_run){ .ticks = s_symbols[i].duration0, .high = s_symbols[i].level0 };
         runs[2 * i + 1] = (struct uboot_io01_run){ .ticks = s_symbols[i].duration1, .high = s_symbols[i].level1 };
     }
-    return uboot_io01_decode_ctrlc(runs, 2 * count) ? UBOOT_IO01_CTRL_C : UBOOT_IO01_MISMATCH;
+    /* A short completed C3 capture ends at the idle threshold. Its final
+     * run can carry the level with zero duration. Confirm that IO01 is high
+     * before crediting that terminator with the configured idle interval. */
+    const uint16_t idle_high_ticks = gpio_get_level(MONITORED_PIN) ? CAPTURE_IDLE_TICKS : 0;
+    return uboot_io01_decode_ctrlc(runs, 2 * count, idle_high_ticks) ? UBOOT_IO01_CTRL_C : UBOOT_IO01_MISMATCH;
 }

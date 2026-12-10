@@ -20,7 +20,7 @@ static bool matches_width(uint32_t ticks, unsigned bits)
            measured <= nominal + UBOOT_IO01_SAMPLE_HZ;
 }
 
-bool uboot_io01_decode_ctrlc(const struct uboot_io01_run *runs, size_t count)
+bool uboot_io01_decode_ctrlc(const struct uboot_io01_run *runs, size_t count, uint16_t idle_high_ticks)
 {
     if (!runs)
         return false;
@@ -29,13 +29,16 @@ bool uboot_io01_decode_ctrlc(const struct uboot_io01_run *runs, size_t count)
     size_t length = 0;
     bool ended = false;
     for (size_t i = 0; i < count; i++) {
-        const struct uboot_io01_run run = runs[i];
+        struct uboot_io01_run run = runs[i];
         if (!run.ticks) {
+            if (!ended && run.high && length && !measured[length - 1].high)
+                run.ticks = idle_high_ticks;
             ended = true;
-            continue;
-        }
-        if (ended)
+            if (!run.ticks)
+                continue;
+        } else if (ended) {
             return false;
+        }
 
         if (length && measured[length - 1].high == run.high) {
             struct measured_run *previous = &measured[length - 1];

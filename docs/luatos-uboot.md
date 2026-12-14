@@ -58,12 +58,21 @@ cover the complete probe window.
 | `io01_ctrlc_seen` | Completed Ctrl+C sends with a matching digital UART frame sampled on the IO01 pad |
 | `io01_frame_mismatch` | Completed Ctrl+C sends with a captured waveform that did not match the frame |
 | `io01_capture_errors` | Completed Ctrl+C sends with no usable sample from the monitor |
+| `io04_ctrlc_seen` | Completed Ctrl+C sends with a matching digital UART frame sampled at the IO04 sense input |
+| `io04_frame_mismatch` | Completed Ctrl+C sends with a captured IO04 waveform that did not match the frame |
+| `io04_capture_errors` | Completed Ctrl+C sends with no usable IO04 sample |
 
-The bridge answers the status request outside the transmit window. A
-completed transmit describes the ESP UART driver. RMT readback checks the
-digital waveform at the ESP's own IO01 pad, without extra wiring. The
-projector-side RX waveform and U-Boot's prompt and command listing are
-separate observations.
+The bridge answers the status request outside the transmit window. The UART
+driver reports completed transmits. The two RMT receivers sample IO01 and
+IO04 during the same send. IO04 is an input with both internal pulls disabled.
+An unplugged IO04 has no defined level. Interpret its counters with an
+attached sense lead.
+
+For a projector-side measurement, run the optional sense wire from IO04 to
+the RX contact on the projector board, where the existing IO01 wire arrives.
+Keep the shared GND and follow the [voltage requirements](../README.md#luatos-core-with-ch343).
+A match at IO04 measures the digital frame at that contact. The prompt and
+command listing show whether U-Boot acted on input.
 
 ## Check the result
 
@@ -72,6 +81,11 @@ send the loader line and observe the bounded Ctrl+C stream at IO01. Send
 `fastboot# ` and confirm that Ctrl+C stops and that exactly one `help`
 line follows. In a separate attempt, use a kernel handoff line and confirm
 that output stops. Reset the bridge between attempts.
+
+For the IO04 bench control, use an isolated IO01 line with the fixture pull-up.
+Check that IO01 matches the frames with IO04 disconnected. Power down the
+bridge, join IO01 to IO04 on the isolated board, then repeat and check that
+both inputs match the same sends.
 
 On the projector, look for the actual `fastboot#` prompt and the command
 listing returned by U-Boot. The host's arming status confirms delivery of

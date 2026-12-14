@@ -46,6 +46,9 @@ struct uboot_probe {
     unsigned io01_ctrlc_seen;
     unsigned io01_frame_mismatch;
     unsigned io01_capture_errors;
+    unsigned io04_ctrlc_seen;
+    unsigned io04_frame_mismatch;
+    unsigned io04_capture_errors;
     /* Remain set after completion for the host's status report. */
     bool armed;
     bool marker_seen;

@@ -99,7 +99,7 @@ enum tx_result {
 #ifdef CONFIG_BRIDGE_LUATOS_UBOOT
 #define UBOOT_CTRL_C UINT8_C(0x03)
 
-static enum uboot_io01_sample last_io01_sample;
+static struct uboot_pad_samples last_pad_samples;
 
 static bool target_input_pending(void)
 {
@@ -124,9 +124,6 @@ static enum tx_result send_line(const void *line, size_t size)
     if (target_input_pending())
         return TX_TARGET_PENDING;
     const bool sample_ctrl_c = size == 1 && *(const uint8_t *)line == UBOOT_CTRL_C;
-    bool sample_started = false;
-    if (sample_ctrl_c)
-        last_io01_sample = UBOOT_IO01_CAPTURE_ERROR;
 #endif
 
     ESP_ERROR_CHECK(gpio_set_level(TARGET_TX_GPIO, 1));
@@ -137,7 +134,7 @@ static enum tx_result send_line(const void *line, size_t size)
                      UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) == ESP_OK) {
 #ifdef CONFIG_BRIDGE_LUATOS_UBOOT
         if (sample_ctrl_c)
-            sample_started = uboot_io01_monitor_start();
+            uboot_io01_monitor_start();
 #endif
         const int sent = uart_write_bytes(TARGET_UART, line, size);
         const esp_err_t done = uart_wait_tx_done(TARGET_UART, pdMS_TO_TICKS(25));
@@ -146,8 +143,8 @@ static enum tx_result send_line(const void *line, size_t size)
     }
     release_target_tx();
 #ifdef CONFIG_BRIDGE_LUATOS_UBOOT
-    if (sample_started)
-        last_io01_sample = uboot_io01_monitor_finish();
+    if (sample_ctrl_c)
+        last_pad_samples = uboot_io01_monitor_finish();
 #endif
     return result;
 }
@@ -196,15 +193,17 @@ static void poll_host(struct d9w_recovery *bridge)
 #elif defined(CONFIG_BRIDGE_LUATOS_UBOOT)
 static void report_probe_status(const struct uboot_probe *bridge)
 {
-    char message[256];
+    char message[384];
     const int size = snprintf(message, sizeof(message),
         "\r\nD9W-UBOOT-STATUS armed=%u marker_seen=%u ctrlc_requested=%u ctrlc_sent=%u "
         "io01_low=%u target_pending=%u tx_errors=%u help_sent=%u "
-        "io01_ctrlc_seen=%u io01_frame_mismatch=%u io01_capture_errors=%u\r\n",
+        "io01_ctrlc_seen=%u io01_frame_mismatch=%u io01_capture_errors=%u "
+        "io04_ctrlc_seen=%u io04_frame_mismatch=%u io04_capture_errors=%u\r\n",
         (unsigned)bridge->armed, (unsigned)bridge->marker_seen,
         bridge->ctrlc_count, bridge->ctrlc_sent, bridge->io01_low,
         bridge->target_pending, bridge->tx_errors, bridge->help_sent,
-        bridge->io01_ctrlc_seen, bridge->io01_frame_mismatch, bridge->io01_capture_errors);
+        bridge->io01_ctrlc_seen, bridge->io01_frame_mismatch, bridge->io01_capture_errors,
+        bridge->io04_ctrlc_seen, bridge->io04_frame_mismatch, bridge->io04_capture_errors);
     ESP_ERROR_CHECK(size > 0 && (size_t)size < sizeof(message) ? ESP_OK : ESP_FAIL);
     write_host(message, (size_t)size);
 }
@@ -218,6 +217,16 @@ static void poll_host(struct uboot_probe *bridge)
     for (int i = 0; i < count; i++) {
         if (uboot_probe_receive_host(bridge, received[i], now))
             report_probe_status(bridge);
+    }
+}
+
+static void record_pad_sample(enum uboot_io01_sample sample, unsigned *seen,
+                              unsigned *mismatched, unsigned *errors)
+{
+    switch (sample) {
+    case UBOOT_IO01_CTRL_C: (*seen)++; break;
+    case UBOOT_IO01_MISMATCH: (*mismatched)++; break;
+    case UBOOT_IO01_CAPTURE_ERROR: (*errors)++; break;
     }
 }
 
@@ -241,11 +250,10 @@ static void poll_probe_tx(struct uboot_probe *bridge)
     case UBOOT_PROBE_TX_CTRLC:
         result = send_line(&ctrl_c, sizeof(ctrl_c));
         if (result == TX_SENT) {
-            switch (last_io01_sample) {
-            case UBOOT_IO01_CTRL_C: bridge->io01_ctrlc_seen++; break;
-            case UBOOT_IO01_MISMATCH: bridge->io01_frame_mismatch++; break;
-            case UBOOT_IO01_CAPTURE_ERROR: bridge->io01_capture_errors++; break;
-            }
+            record_pad_sample(last_pad_samples.io01, &bridge->io01_ctrlc_seen,
+                              &bridge->io01_frame_mismatch, &bridge->io01_capture_errors);
+            record_pad_sample(last_pad_samples.io04, &bridge->io04_ctrlc_seen,
+                              &bridge->io04_frame_mismatch, &bridge->io04_capture_errors);
         }
         break;
     case UBOOT_PROBE_TX_HELP:

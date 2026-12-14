@@ -391,6 +391,10 @@ class UBootProbeTests(unittest.TestCase):
         status_line[:-2] + b" io01_ctrlc_seen=14 io01_frame_mismatch=0 "
         b"io01_capture_errors=4294967295\r\n"
     )
+    io04_status_suffix = (
+        b" io04_ctrlc_seen=13 io04_frame_mismatch=4294967295 io04_capture_errors=0\r\n"
+    )
+    io04_status_line = extended_status_line[:-2] + io04_status_suffix
 
     def invoke(self, output, opening, *, status_output=None, vid=0x1A86, pid=0x55D3):
         serial_tools = types.SimpleNamespace(list_ports=types.SimpleNamespace(
@@ -496,7 +500,7 @@ class UBootProbeTests(unittest.TestCase):
 
     def test_status_request_is_separate_and_target_output_is_live(self):
         raw = b"\x00\xff\r\n"
-        reply = b"background\r\n" + self.extended_status_line + b"\x80"
+        reply = b"background\r\n" + self.io04_status_line + b"\x80"
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary) / "probe.bin"
             status_output = Path(temporary) / "status.bin"
@@ -532,6 +536,7 @@ class UBootProbeTests(unittest.TestCase):
             "armed": 1, "marker_seen": 1, "ctrlc_requested": 17, "ctrlc_sent": 15,
             "io01_low": 1, "target_pending": 3, "tx_errors": 1, "help_sent": 0,
             "io01_ctrlc_seen": 14, "io01_frame_mismatch": 0, "io01_capture_errors": 0xFFFFFFFF,
+            "io04_ctrlc_seen": 13, "io04_frame_mismatch": 0xFFFFFFFF, "io04_capture_errors": 0,
         }, report["bridge_status"]["diagnostics"])
         self.assertEqual([mock.call(b"D9W:ARM-UBOOT\n"), mock.call(b"D9W:UBOOT-STATUS\n")],
                          stream.write.call_args_list)
@@ -565,6 +570,13 @@ class UBootProbeTests(unittest.TestCase):
             "io01_low": 1, "target_pending": 3, "tx_errors": 1, "help_sent": 0,
         }), probe.parse_uboot_status(self.status_line))
 
+    def test_status_parser_preserves_io01_only_result(self):
+        self.assertEqual(("received", {
+            "armed": 1, "marker_seen": 1, "ctrlc_requested": 17, "ctrlc_sent": 15,
+            "io01_low": 1, "target_pending": 3, "tx_errors": 1, "help_sent": 0,
+            "io01_ctrlc_seen": 14, "io01_frame_mismatch": 0, "io01_capture_errors": 0xFFFFFFFF,
+        }), probe.parse_uboot_status(self.extended_status_line))
+
     def test_status_parser_requires_one_complete_exact_line_with_valid_values(self):
         line = self.status_line
         extended = self.extended_status_line
@@ -588,6 +600,17 @@ class UBootProbeTests(unittest.TestCase):
             (extended.replace(b"io01_frame_mismatch=0", b"io01_frame_mismatch=-1"), "invalid_reply"),
             (extended.replace(b"io01_capture_errors=4294967295",
                               b"io01_capture_errors=4294967296"), "invalid_reply"),
+            (line[:-2] + self.io04_status_suffix, "invalid_reply"),
+            (extended[:-2] + b" io04_ctrlc_seen=13", "incomplete_reply"),
+            (extended[:-2] + b" io04_ctrlc_seen=13\r\n", "invalid_reply"),
+            (self.io04_status_line.replace(b"io04_frame_mismatch=4294967295 ", b""),
+             "invalid_reply"),
+            (self.io04_status_line.replace(b"io04_ctrlc_seen=13", b"io04_ctrlc_seen=013"),
+             "invalid_reply"),
+            (self.io04_status_line.replace(b"io04_capture_errors=0", b"io04_capture_errors=-1"),
+             "invalid_reply"),
+            (self.io04_status_line.replace(b"io04_frame_mismatch=4294967295",
+                                           b"io04_frame_mismatch=4294967296"), "invalid_reply"),
         )
         for payload, expected in cases:
             with self.subTest(payload=payload):

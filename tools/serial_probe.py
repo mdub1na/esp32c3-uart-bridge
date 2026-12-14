@@ -49,7 +49,10 @@ UBOOT_STATUS_LINE = re.compile(
     rb"tx_errors=(?P<tx_errors>0|[1-9][0-9]{0,9}) help_sent=(?P<help_sent>[01])"
     rb"(?: io01_ctrlc_seen=(?P<io01_ctrlc_seen>0|[1-9][0-9]{0,9}) "
     rb"io01_frame_mismatch=(?P<io01_frame_mismatch>0|[1-9][0-9]{0,9}) "
-    rb"io01_capture_errors=(?P<io01_capture_errors>0|[1-9][0-9]{0,9}))?"
+    rb"io01_capture_errors=(?P<io01_capture_errors>0|[1-9][0-9]{0,9})"
+    rb"(?: io04_ctrlc_seen=(?P<io04_ctrlc_seen>0|[1-9][0-9]{0,9}) "
+    rb"io04_frame_mismatch=(?P<io04_frame_mismatch>0|[1-9][0-9]{0,9}) "
+    rb"io04_capture_errors=(?P<io04_capture_errors>0|[1-9][0-9]{0,9}))?)?"
 )
 
 

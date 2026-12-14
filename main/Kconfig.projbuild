@@ -16,6 +16,15 @@ config BRIDGE_LUATOS_RECOVERY
         requests and bounded operation frames. Target TX starts isolated
         and is released after every transmitted frame.
 
+config BRIDGE_LUATOS_UBOOT
+    bool "U-Boot console probe over LuatOS UART"
+    depends on BRIDGE_LUATOS && !BRIDGE_LUATOS_RECOVERY
+    default n
+    help
+        Start in receive-only mode. After an explicit host request, probe
+        the normal D9W autoboot stop key within a bounded interval and
+        send help once if the U-Boot prompt is observed.
+
 config BRIDGE_INTERNAL_LOOPBACK
     bool "TEST ONLY: internal UART loopback with automatic initial arming"
     depends on !BRIDGE_LUATOS

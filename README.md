@@ -23,7 +23,7 @@ Start by [building the profile for your board](#build). The SuperMini loopback b
 ```text
 ├── .github/workflows/    # CI host checks and firmware builds
 ├── main/                 # SuperMini and LuatOS firmware and input handling
-├── tools/                # Serial discovery, loopback, capture and one-shot sender
+├── tools/                # Serial discovery, loopback, capture and console probes
 ├── scripts/build.sh      # Build a board profile against the locked SDK
 ├── tests/                # Host transport and firmware state checks
 ├── docs/mac-validation.md # Hardware results and untested boundaries
@@ -32,6 +32,7 @@ Start by [building the profile for your board](#build). The SuperMini loopback b
 ├── sdkconfig.defaults    # Normal firmware configuration
 ├── sdkconfig.loopback    # Explicit internal-loopback diagnostic override
 ├── sdkconfig.luatos      # LuatOS CORE board override
+├── sdkconfig.luatos-uboot # Opt-in D9W console probe
 ├── requirements-host.txt # Pinned Python serial dependency
 └── LICENSE               # Apache License 2.0 for the project
 ```
@@ -64,6 +65,7 @@ Run the command for your board and test from this repository.
 sh scripts/build.sh normal    # SuperMini bridge
 sh scripts/build.sh loopback  # SuperMini internal test
 sh scripts/build.sh luatos    # LuatOS CORE with CH343
+sh scripts/build.sh luatos-uboot # Opt-in D9W U-Boot console probe
 ```
 
 Each mode keeps a separate build directory and generated configuration. `normal` is the default. The build checks the SDK commit against `idf.lock.json`. Wi-Fi and Bluetooth are disabled.
@@ -109,6 +111,8 @@ python tools/serial_probe.py one-shot PORT --prompt 'device> ' --line 'help' \
 ```
 
 Only an explicit framed request from the host can enable IO01. The firmware allows one valid request per ESP32 boot, checks that the target RX is already high, pulls it low only for the transmit bits, then releases it. The target or a suitable interface must supply the high level. Keep the bridge powered while the target drives connected pins. A successful host write confirms delivery to the adapter port. Inspect the captured target response to confirm execution.
+
+For D9W Mini startup, the separate [U-Boot probe profile](docs/luatos-uboot.md) tries the standard Ctrl+C autoboot key and records the console response to `help`.
 
 ## Check the bridge on a Mac
 
